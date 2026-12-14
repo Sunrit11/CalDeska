@@ -22,8 +22,8 @@ from googleapiclient.discovery import build
 SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"]
 LCD_COLS = 16
 SCROLL_GAP = "   "
-SCROLL_PAUSE_TICKS = 4
 TICK_SECONDS = 0.5
+SCROLL_PAUSE_TICKS = int(round(5.0 / TICK_SECONDS))
 
 
 def sanitize_lcd(text: str) -> str:
@@ -107,15 +107,10 @@ def fetch_todays_events(service, calendar_id: str, now: datetime) -> list[dict[s
     return [ev for ev in resp.get("items", []) if ev.get("status") != "cancelled"]
 
 
-def format_train_row(label: str, right_text: str) -> str:
-    """Format a static 16-char train-board row: '<label>    <right_text>'."""
-    max_label = LCD_COLS - len(right_text) - 1
-    trimmed = label[:max(0, max_label)]
-    return f"{trimmed:<{LCD_COLS - len(right_text)}}{right_text}"
-
-
-def build_display_lines(events: list[dict[str, Any]], now: datetime) -> tuple[str, str, bool]:
-    """Choose what to show on Line 1 and Line 2 of the 16x2 LCD, plus whether a live clock is shown."""
+def build_display_rows(
+    events: list[dict[str, Any]], now: datetime
+) -> tuple[tuple[str, str], tuple[str, str]]:
+    """Return ((curr_name, curr_clock), (next_name, next_time)) for the 16x2 LCD."""
     local_tz = now.tzinfo
     timed_ongoing: list[tuple[datetime, datetime, str]] = []
     allday_ongoing: list[str] = []
@@ -141,35 +136,47 @@ def build_display_lines(events: list[dict[str, Any]], now: datetime) -> tuple[st
     clock_str = f"{now:%H}{colon}{now:%M}"
 
     if timed_ongoing:
-        start_dt, end_dt, title = timed_ongoing[0]
-        time_range = f"{start_dt:%H:%M}-{end_dt:%H:%M}"
-        rem = format_remaining(end_dt - now)
-        line2 = format_train_row(time_range, rem)
-        return title, line2, False
-
-    if allday_ongoing:
-        return allday_ongoing[0], format_train_row("All Day", clock_str), True
+        curr_title = timed_ongoing[0][2]
+    elif allday_ongoing:
+        curr_title = allday_ongoing[0]
+    else:
+        curr_title = "Free"
 
     if upcoming:
-        start_dt, _end_dt, title = upcoming[0]
-        line1 = format_train_row("Free", clock_str)
-        line2 = format_train_row(title, f"{start_dt:%H:%M}")
-        return line1, line2, True
+        next_start, _next_end, next_title = upcoming[0]
+        row2 = (next_title, f"{next_start:%H:%M}")
+    else:
+        row2 = ("No More Events", "")
 
-    return "No More Events", f"{now:%a %b %d} {clock_str}", True
+    return (curr_title, clock_str), row2
 
 
-def scroll_window(text: str, tick: int) -> str:
-    """Return a 16-char slice of text, smoothly scrolling if longer than 16 chars."""
-    if len(text) <= LCD_COLS:
-        return text.ljust(LCD_COLS)
+def scroll_window(text: str, width: int, tick: int) -> str:
+    """Return a width-char slice of text, pausing 5s at start before scrolling."""
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text.ljust(width)
 
     padded = text + SCROLL_GAP
     cycle = len(padded)
-    step = tick % (cycle + SCROLL_PAUSE_TICKS)
-    offset = 0 if step < SCROLL_PAUSE_TICKS else (step - SCROLL_PAUSE_TICKS) % cycle
+    period = cycle + max(0, SCROLL_PAUSE_TICKS - 1)
+    step = tick % period
+    offset = 0 if step < SCROLL_PAUSE_TICKS else (step - SCROLL_PAUSE_TICKS + 1) % cycle
     doubled = padded + padded
-    return doubled[offset : offset + LCD_COLS]
+    return doubled[offset : offset + width]
+
+
+def render_row(left: str, right: str, tick: int) -> tuple[str, bool]:
+    """Render a 16-char LCD row, scrolling only the left name if it overflows."""
+    if right:
+        name_width = LCD_COLS - len(right) - 1
+        needs_scroll = len(left) > name_width
+        left_win = scroll_window(left, name_width, tick)
+        return f"{left_win} {right}"[:LCD_COLS].ljust(LCD_COLS), needs_scroll
+
+    needs_scroll = len(left) > LCD_COLS
+    return scroll_window(left, LCD_COLS, tick), needs_scroll
 
 
 def detect_serial_port() -> str | None:
@@ -211,10 +218,10 @@ def main() -> int:
     last_sent: tuple[str, str] | None = None
     last_fetch = 0.0
     events: list[dict[str, Any]] = []
-    line1_full = "CalDeska Syncing"
-    line2_full = ""
-    has_clock = False
-    tick = 0
+    row1 = ("CalDeska Syncing", "")
+    row2 = ("", "")
+    tick1 = 0
+    tick2 = 0
 
     print("CalDeska running. Press Ctrl+C to stop.")
 
@@ -222,28 +229,29 @@ def main() -> int:
         while True:
             now = datetime.now().astimezone()
 
+            fetch_ok = True
             if time.monotonic() - last_fetch >= args.poll_seconds:
                 try:
                     events = fetch_todays_events(service, args.calendar, now)
                     last_fetch = time.monotonic()
                 except Exception as exc:
                     print(f"Calendar fetch error: {exc}", file=sys.stderr)
-                    line1_full = "Sync Error"
-                    line2_full = sanitize_lcd(str(exc))[:LCD_COLS]
-                    has_clock = False
-                else:
-                    new_l1, new_l2, has_clock = build_display_lines(events, now)
-                    if (new_l1, new_l2) != (line1_full, line2_full):
-                        line1_full, line2_full = new_l1, new_l2
-                        tick = 0
-            else:
-                new_l1, new_l2, has_clock = build_display_lines(events, now)
-                if (new_l1, new_l2) != (line1_full, line2_full):
-                    line1_full, line2_full = new_l1, new_l2
-                    tick = 0
+                    row1 = ("Sync Error", "")
+                    row2 = (sanitize_lcd(str(exc)), "")
+                    tick1 = 0
+                    tick2 = 0
+                    fetch_ok = False
 
-            v1 = scroll_window(line1_full, tick)
-            v2 = line2_full[:LCD_COLS].ljust(LCD_COLS)
+            if fetch_ok:
+                new_r1, new_r2 = build_display_rows(events, now)
+                if new_r1[0] != row1[0]:
+                    tick1 = 0
+                if new_r2 != row2:
+                    tick2 = 0
+                row1, row2 = new_r1, new_r2
+
+            v1, scroll1 = render_row(row1[0], row1[1], tick1)
+            v2, scroll2 = render_row(row2[0], row2[1], tick2)
 
             if (v1, v2) != last_sent:
                 if args.dry_run:
@@ -274,18 +282,14 @@ def main() -> int:
                             ser = None
                             last_sent = None
 
-            needs_scroll = len(line1_full) > LCD_COLS
-            if needs_scroll:
-                tick += 1
+            if scroll1 or scroll2:
+                tick1 = (tick1 + 1) if scroll1 else 0
+                tick2 = (tick2 + 1) if scroll2 else 0
                 time.sleep(TICK_SECONDS)
-            elif has_clock:
-                tick = 0
-                time.sleep(max(0.1, 1.0 - now.microsecond / 1_000_000.0))
             else:
-                tick = 0
-                secs_to_next_min = 60.0 - (now.second + now.microsecond / 1_000_000.0)
-                secs_to_next_poll = max(0.5, args.poll_seconds - (time.monotonic() - last_fetch))
-                time.sleep(max(0.5, min(secs_to_next_min, secs_to_next_poll)))
+                tick1 = 0
+                tick2 = 0
+                time.sleep(max(0.05, 1.0 - now.microsecond / 1_000_000.0))
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
