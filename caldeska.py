@@ -215,22 +215,28 @@ def main() -> int:
         return 1
 
     ser: serial.Serial | None = None
-    last_sent: tuple[str, str] | None = None
+    last_sent_state: tuple[str, str, str] | None = None
+    last_sync = 0.0
     last_fetch = 0.0
+    last_wall_ts = time.time()
     events: list[dict[str, Any]] = []
     row1 = ("CalDeska Syncing", "")
     row2 = ("", "")
     tick1 = 0
     tick2 = 0
+    last_dry_rendered: tuple[str, str] | None = None
 
     print("CalDeska running. Press Ctrl+C to stop.")
 
     try:
         while True:
+            now_wall_ts = time.time()
+            woke_from_sleep = (now_wall_ts - last_wall_ts) > 10.0
+            last_wall_ts = now_wall_ts
             now = datetime.now().astimezone()
 
             fetch_ok = True
-            if time.monotonic() - last_fetch >= args.poll_seconds:
+            if woke_from_sleep or last_fetch == 0.0 or (time.monotonic() - last_fetch >= args.poll_seconds):
                 try:
                     events = fetch_todays_events(service, args.calendar, now)
                     last_fetch = time.monotonic()
@@ -250,46 +256,68 @@ def main() -> int:
                     tick2 = 0
                 row1, row2 = new_r1, new_r2
 
-            v1, scroll1 = render_row(row1[0], row1[1], tick1)
-            v2, scroll2 = render_row(row2[0], row2[1], tick2)
+            curr_name = row1[0][:63]
+            next_name = row2[0][:63]
+            next_time = row2[1]
+            state = (curr_name, next_name, next_time)
 
-            if (v1, v2) != last_sent:
-                if args.dry_run:
+            if args.dry_run:
+                v1, scroll1 = render_row(row1[0], row1[1], tick1)
+                v2, scroll2 = render_row(row2[0], row2[1], tick2)
+                if (v1, v2) != last_dry_rendered:
                     print(f"[{v1}] / [{v2}]")
-                    last_sent = (v1, v2)
+                    last_dry_rendered = (v1, v2)
+                if scroll1 or scroll2:
+                    tick1 = (tick1 + 1) if scroll1 else 0
+                    tick2 = (tick2 + 1) if scroll2 else 0
+                    time.sleep(TICK_SECONDS)
                 else:
-                    if ser is None:
-                        port = args.port or detect_serial_port()
-                        if port:
-                            try:
-                                ser = open_serial(port, args.baud)
-                                print(f"Connected to {port}")
-                            except serial.SerialException as exc:
-                                print(f"Serial open error on {port}: {exc}", file=sys.stderr)
-                                ser = None
-                    if ser is not None:
-                        try:
-                            payload = f"{v1}|{v2}\n".encode("ascii", "replace")
-                            ser.write(payload)
-                            ser.flush()
-                            last_sent = (v1, v2)
-                        except serial.SerialException as exc:
-                            print(f"Serial write error: {exc}", file=sys.stderr)
-                            try:
-                                ser.close()
-                            except Exception:
-                                pass
-                            ser = None
-                            last_sent = None
+                    tick1 = 0
+                    tick2 = 0
+                    time.sleep(max(0.05, 1.0 - now.microsecond / 1_000_000.0))
+                continue
 
-            if scroll1 or scroll2:
-                tick1 = (tick1 + 1) if scroll1 else 0
-                tick2 = (tick2 + 1) if scroll2 else 0
-                time.sleep(TICK_SECONDS)
-            else:
-                tick1 = 0
-                tick2 = 0
-                time.sleep(max(0.05, 1.0 - now.microsecond / 1_000_000.0))
+            if ser is None:
+                port = args.port or detect_serial_port()
+                if port:
+                    try:
+                        ser = open_serial(port, args.baud)
+                        print(f"Connected to {port}")
+                        last_sync = 0.0
+                    except serial.SerialException as exc:
+                        print(f"Serial open error on {port}: {exc}", file=sys.stderr)
+                        ser = None
+
+            needs_sync = (
+                woke_from_sleep
+                or last_sync == 0.0
+                or state != last_sent_state
+                or (time.monotonic() - last_sync >= args.poll_seconds)
+            )
+
+            if ser is not None and needs_sync:
+                try:
+                    if fetch_ok:
+                        payload = f"SYNC|{now:%H:%M:%S}|{curr_name}|{next_name}|{next_time}\n"
+                    else:
+                        payload = f"{curr_name[:LCD_COLS]}|{next_name[:LCD_COLS]}\n"
+                    ser.write(payload.encode("ascii", "replace"))
+                    ser.flush()
+                    last_sent_state = state
+                    last_sync = time.monotonic()
+                except serial.SerialException as exc:
+                    print(f"Serial write error: {exc}", file=sys.stderr)
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    ser = None
+                    last_sent_state = None
+                    last_sync = 0.0
+
+            secs_to_next_min = 60.0 - (now.second + now.microsecond / 1_000_000.0)
+            secs_to_next_poll = max(0.5, args.poll_seconds - (time.monotonic() - last_fetch))
+            time.sleep(max(0.5, min(5.0, secs_to_next_min, secs_to_next_poll)))
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
